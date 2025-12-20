@@ -1,7 +1,7 @@
 "use client"
 import { useState, useEffect } from "react";
 import { createClient } from "@/utils/supabase/client";
-import { Calendar, Search, MapPin, CalendarPlus, Download } from "lucide-react";
+import { Calendar, Search, MapPin, CalendarPlus } from "lucide-react";
 
 type Shift = {
     id: string;
@@ -26,65 +26,6 @@ export default function PublicRosterViewer() {
     const [loading, setLoading] = useState(true);
     const [filterId, setFilterId] = useState("");
 
-    // --- 1. LÓGICA PARA GENERAR ARCHIVO .ICS (LOTE) ---
-    const downloadICS = () => {
-        if (!filterId) return alert("Primero selecciona tu nombre en el buscador.");
-
-        // Filtramos solo los turnos donde está el usuario
-        const myShifts = shifts.filter(s => s.shift_assignments.some(a => a.volunteer.id === filterId));
-
-        if (myShifts.length === 0) return alert("No tienes turnos asignados este mes.");
-
-        // Cabecera del archivo ICS
-        let icsContent = `BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//GestorTurnos//NONSGML v1.0//EN\nCALSCALE:GREGORIAN\nMETHOD:PUBLISH\n`;
-
-        myShifts.forEach(shift => {
-            const assignment = shift.shift_assignments.find(a => a.volunteer.id === filterId);
-            const role = assignment?.is_captain ? "CAPITÁN" : "VOLUNTARIO";
-
-            // Formatear fecha: YYYYMMDDTHHmmss
-            const dateClean = shift.date.replace(/-/g, '');
-            const startClean = shift.start_time.replace(/:/g, '').slice(0, 6);
-            const endClean = shift.end_time.replace(/:/g, '').slice(0, 6);
-
-            const startDT = `${dateClean}T${startClean}`;
-            const endDT = `${dateClean}T${endClean}`;
-
-            const location = shift.locations?.name || "Ubicación General";
-            const summary = `Turno Voluntariado (${role})`;
-            const description = `Rol: ${role}\\nUbicación: ${location}\\nRecuerda llegar puntual.`;
-
-            // Bloque del evento
-            icsContent += `BEGIN:VEVENT\n`;
-            icsContent += `UID:${shift.id}-${filterId}@tudominio.com\n`; // ID único
-            icsContent += `DTSTAMP:${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}Z\n`;
-            icsContent += `DTSTART:${startDT}\n`;
-            icsContent += `DTEND:${endDT}\n`;
-            icsContent += `SUMMARY:${summary}\n`;
-            icsContent += `DESCRIPTION:${description}\n`;
-            icsContent += `LOCATION:${location}\n`;
-
-            // --- ALARMA DE 1 DÍA ANTES ---
-            icsContent += `BEGIN:VALARM\n`;
-            icsContent += `TRIGGER:-P1D\n`; // P1D = Period 1 Day antes
-            icsContent += `ACTION:DISPLAY\n`;
-            icsContent += `DESCRIPTION:Recordatorio de Turno Mañana\n`;
-            icsContent += `END:VALARM\n`;
-
-            icsContent += `END:VEVENT\n`;
-        });
-
-        icsContent += `END:VCALENDAR`;
-
-        // Crear Blob y descargar
-        const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
-        const link = document.createElement('a');
-        link.href = window.URL.createObjectURL(blob);
-        link.setAttribute('download', `mis_turnos_${month}_${year}.ics`);
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-    };
 
     // --- 2. LÓGICA PARA GOOGLE CALENDAR (INDIVIDUAL) ---
     const generateGoogleCalendarUrl = (shift: Shift, myAssignment?: any) => {
@@ -173,16 +114,7 @@ export default function PublicRosterViewer() {
                         </select>
                     </div>
 
-                    {/* BOTÓN DESCARGA MASIVA (Solo visible si hay filtro) */}
-                    {filterId && (
-                        <button
-                            onClick={downloadICS}
-                            className="flex items-center justify-center gap-2 bg-black text-white px-4 py-2 rounded-lg hover:bg-gray-800 transition text-sm font-bold shadow-md animate-in fade-in"
-                        >
-                            <Download size={16} />
-                            Guardar Todo
-                        </button>
-                    )}
+
                 </div>
             </div>
 
