@@ -172,14 +172,15 @@ export const RosterPdfDocument = ({ month, year, shifts }: Props) => {
                                                         {shift.shift_assignments
                                                             .filter((a: any) => a.is_captain)
                                                             .map((a: any) => (
-                                                                <Text key={a.id} style={styles.captainName}>{a.volunteer.full_name}</Text>
+                                                                a.id !== null && <Text key={a.id} style={styles.captainName}>{a.volunteer?.full_name}</Text>
+
                                                             ))
                                                         }
                                                         {/* Voluntarios Después */}
                                                         {shift.shift_assignments
                                                             .filter((a: any) => !a.is_captain)
                                                             .map((a: any) => (
-                                                                <Text key={a.id} style={styles.volunteerName}>{a.volunteer.full_name}</Text>
+                                                                <Text key={a.id} style={styles.volunteerName}>{a.volunteer?.full_name}</Text>
                                                             ))
                                                         }
                                                     </View>

@@ -48,6 +48,7 @@ export default function RosterManager() {
 
     const loadVolunteersList = async () => {
         const { data } = await supabase.from('volunteers').select('id, full_name, role, group_id').order('full_name');
+
         if (data) setAllVolunteersList(data);
     };
 
@@ -73,6 +74,7 @@ export default function RosterManager() {
 
         setShifts(data as any || []);
         setLoading(false);
+
     };
 
     const handleGenerate = async () => {
@@ -170,8 +172,8 @@ export default function RosterManager() {
                             <button
                                 disabled={loading || shifts.length === 0}
                                 className={`flex items-center gap-2 px-4 py-2 rounded font-bold shadow transition ${loading || shifts.length === 0
-                                        ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
-                                        : 'bg-red-600 text-white hover:bg-red-700'
+                                    ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
+                                    : 'bg-red-600 text-white hover:bg-red-700'
                                     }`}
                             >
                                 <FileText size={18} />
@@ -255,7 +257,9 @@ export default function RosterManager() {
                                             {shift.shift_assignments.length === 0 && <p className="text-xs text-red-500 font-bold">⚠ Turno Vacío</p>}
 
                                             {shift.shift_assignments.map(assign => (
-                                                <div key={assign.id} className={`flex justify-between items-center text-sm p-1 rounded ${assign.volunteer.id === filterId ? 'bg-yellow-100 ring-1 ring-yellow-300' : ''} group/item`}>
+
+                                                <div key={assign.id} className={`flex justify-between items-center text-sm p-1 rounded ${assign.volunteer?.id === filterId ? 'bg-yellow-100 ring-1 ring-yellow-300' : ''} group/item`}>
+
                                                     <div className="flex items-center gap-2">
                                                         <div className={`w-2 h-2 rounded-full ${assign.is_captain ? 'bg-purple-600' : 'bg-green-500'}`}></div>
                                                         <span className={assign.is_captain ? 'font-bold text-gray-800' : 'text-gray-600'}>
