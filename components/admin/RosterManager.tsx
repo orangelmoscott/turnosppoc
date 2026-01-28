@@ -55,7 +55,9 @@ export default function RosterManager() {
     const fetchShifts = async () => {
         setLoading(true);
         const startStr = `${year}-${String(month).padStart(2, '0')}-01`;
-        const endStr = `${year}-${String(month).padStart(2, '0')}-31`;
+        // Calcular el último día del mes correctamente
+        const lastDay = new Date(year, month, 0).getDate();
+        const endStr = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 
         const { data } = await supabase
             .from('generated_shifts')

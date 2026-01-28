@@ -1,7 +1,7 @@
 "use client"
 import { useState, useEffect } from "react";
 import { createClient } from "@/utils/supabase/client";
-import { Calendar, Search, MapPin, CalendarPlus } from "lucide-react";
+import { Calendar, Search, MapPin, CalendarPlus, Download } from "lucide-react";
 
 type Shift = {
     id: string;
@@ -19,15 +19,72 @@ type Shift = {
 export default function PublicRosterViewer() {
     const supabase = createClient();
 
-    const [month, setMonth] = useState(new Date().getMonth() + 1);
-    const [year, setYear] = useState(new Date().getFullYear());
+    // CAMBIO: Obtener mes y año actual de forma explícita
+    const today = new Date();
+    const currentMonth = today.getMonth() + 1; // getMonth() devuelve 0-11, sumamos 1 para 1-12
+    const currentYear = today.getFullYear();
+
+    const [month, setMonth] = useState(currentMonth);
+    const [year, setYear] = useState(currentYear);
     const [shifts, setShifts] = useState<Shift[]>([]);
     const [volunteersList, setVolunteersList] = useState<{ id: string, full_name: string }[]>([]);
     const [loading, setLoading] = useState(true);
     const [filterId, setFilterId] = useState("");
 
+    // Función para descargar ICS
+    const downloadICS = () => {
+        if (!filterId) return alert("Primero selecciona tu nombre en el buscador.");
 
-    // --- 2. LÓGICA PARA GOOGLE CALENDAR (INDIVIDUAL) ---
+        const myShifts = shifts.filter(s => s.shift_assignments.some(a => a.volunteer.id === filterId));
+
+        if (myShifts.length === 0) return alert("No tienes turnos asignados este mes.");
+
+        let icsContent = `BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//GestorTurnos//NONSGML v1.0//EN\nCALSCALE:GREGORIAN\nMETHOD:PUBLISH\n`;
+
+        myShifts.forEach(shift => {
+            const assignment = shift.shift_assignments.find(a => a.volunteer.id === filterId);
+            const role = assignment?.is_captain ? "CAPITÁN" : "VOLUNTARIO";
+
+            const dateClean = shift.date.replace(/-/g, '');
+            const startClean = shift.start_time.replace(/:/g, '').slice(0, 6);
+            const endClean = shift.end_time.replace(/:/g, '').slice(0, 6);
+
+            const startDT = `${dateClean}T${startClean}`;
+            const endDT = `${dateClean}T${endClean}`;
+
+            const location = shift.locations?.name || "Ubicación General";
+            const summary = `Turno Voluntariado (${role})`;
+            const description = `Rol: ${role}\\nUbicación: ${location}\\nRecuerda llegar puntual.`;
+
+            icsContent += `BEGIN:VEVENT\n`;
+            icsContent += `UID:${shift.id}-${filterId}@tudominio.com\n`;
+            icsContent += `DTSTAMP:${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}Z\n`;
+            icsContent += `DTSTART:${startDT}\n`;
+            icsContent += `DTEND:${endDT}\n`;
+            icsContent += `SUMMARY:${summary}\n`;
+            icsContent += `DESCRIPTION:${description}\n`;
+            icsContent += `LOCATION:${location}\n`;
+
+            icsContent += `BEGIN:VALARM\n`;
+            icsContent += `TRIGGER:-P1D\n`;
+            icsContent += `ACTION:DISPLAY\n`;
+            icsContent += `DESCRIPTION:Recordatorio de Turno Mañana\n`;
+            icsContent += `END:VALARM\n`;
+
+            icsContent += `END:VEVENT\n`;
+        });
+
+        icsContent += `END:VCALENDAR`;
+
+        const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
+        const link = document.createElement('a');
+        link.href = window.URL.createObjectURL(blob);
+        link.setAttribute('download', `mis_turnos_${month}_${year}.ics`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+    };
+
     const generateGoogleCalendarUrl = (shift: Shift, myAssignment?: any) => {
         const dateClean = shift.date.replace(/-/g, '');
         const startClean = shift.start_time.replace(/:/g, '').slice(0, 6);
@@ -54,7 +111,9 @@ export default function PublicRosterViewer() {
     const fetchShifts = async () => {
         setLoading(true);
         const startStr = `${year}-${String(month).padStart(2, '0')}-01`;
-        const endStr = `${year}-${String(month).padStart(2, '0')}-31`;
+        // Calcular el último día del mes correctamente
+        const lastDay = new Date(year, month, 0).getDate();
+        const endStr = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 
         const { data } = await supabase
             .from('generated_shifts')
@@ -96,10 +155,22 @@ export default function PublicRosterViewer() {
                         ))}
                     </select>
                     <input type="number" value={year} onChange={e => setYear(Number(e.target.value))} className="border rounded-lg p-2 w-20 bg-gray-50 font-medium text-gray-700" />
+
+                    {/* NUEVO: Botón para volver al mes actual */}
+                    {(month !== currentMonth || year !== currentYear) && (
+                        <button
+                            onClick={() => {
+                                setMonth(currentMonth);
+                                setYear(currentYear);
+                            }}
+                            className="text-xs bg-blue-50 text-blue-600 px-3 py-2 rounded-lg hover:bg-blue-100 transition font-medium"
+                        >
+                            Mes Actual
+                        </button>
+                    )}
                 </div>
 
                 <div className="flex flex-col md:flex-row gap-2 w-full md:w-auto">
-                    {/* BUSCADOR */}
                     <div className="flex items-center gap-2 bg-gray-50 px-3 py-2 rounded-lg border border-gray-200 w-full md:w-auto">
                         <Search size={18} className="text-gray-400" />
                         <select
@@ -114,7 +185,15 @@ export default function PublicRosterViewer() {
                         </select>
                     </div>
 
-
+                    {filterId && (
+                        <button
+                            onClick={downloadICS}
+                            className="flex items-center justify-center gap-2 bg-black text-white px-4 py-2 rounded-lg hover:bg-gray-800 transition text-sm font-bold shadow-md animate-in fade-in"
+                        >
+                            <Download size={16} />
+                            Guardar Todo
+                        </button>
+                    )}
                 </div>
             </div>
 
@@ -175,7 +254,6 @@ export default function PublicRosterViewer() {
                                                 })}
                                             </div>
 
-                                            {/* Botón Individual (opcional, se mantiene por si acaso) */}
                                             <div className="px-3 pb-3 pt-1">
                                                 <a
                                                     href={generateGoogleCalendarUrl(shift, myAssignment)}
