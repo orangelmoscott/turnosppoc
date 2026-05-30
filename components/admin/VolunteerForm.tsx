@@ -15,6 +15,7 @@ export type VolunteerFromDB = {
     role: 'Capitan' | 'Voluntario';
     group_id: string | null;
     notes: string | null;
+    phone: string | null;
     availabilities: { day_of_week: string; start_time: string; end_time: string }[];
 };
 
@@ -23,6 +24,7 @@ type FormData = {
     role: 'Capitan' | 'Voluntario';
     group_id: string;
     notes: string;
+    phone: string;
     availabilities: {
         day_of_week: string;
         slot_str: string;
@@ -63,6 +65,7 @@ export default function VolunteerForm({ onSuccess, volunteerToEdit, onCancelEdit
             setValue("role", volunteerToEdit.role);
             setValue("group_id", volunteerToEdit.group_id || "");
             setValue("notes", volunteerToEdit.notes || "");
+            setValue("phone", volunteerToEdit.phone || "");
 
             // Transformar disponibilidad de la DB al formato del Form (slot_str)
             const formattedAvails = volunteerToEdit.availabilities.map(av => ({
@@ -78,6 +81,7 @@ export default function VolunteerForm({ onSuccess, volunteerToEdit, onCancelEdit
                 role: "Voluntario",
                 group_id: "",
                 notes: "",
+                phone: "",
                 availabilities: []
             });
         }
@@ -96,7 +100,8 @@ export default function VolunteerForm({ onSuccess, volunteerToEdit, onCancelEdit
                     full_name: data.full_name,
                     role: data.role,
                     group_id: data.group_id,
-                    notes: data.notes
+                    notes: data.notes,
+                    phone: data.phone
                 })
                 .eq('id', volId);
 
@@ -113,7 +118,8 @@ export default function VolunteerForm({ onSuccess, volunteerToEdit, onCancelEdit
                     full_name: data.full_name,
                     role: data.role,
                     group_id: data.group_id,
-                    notes: data.notes
+                    notes: data.notes,
+                    phone: data.phone
                 })
                 .select()
                 .single();
@@ -161,7 +167,8 @@ export default function VolunteerForm({ onSuccess, volunteerToEdit, onCancelEdit
                     <option value="Capitan">Capitán</option>
                 </select>
                 <input {...register("group_id")} placeholder="ID Grupo (ej: GRP001)" className="border p-2 rounded" />
-                <input {...register("notes")} placeholder="Notas" className="border p-2 rounded" />
+                <input {...register("phone")} placeholder="Teléfono / WhatsApp" className="border p-2 rounded" />
+                <input {...register("notes")} placeholder="Notas" className="border p-2 rounded md:col-span-2" />
             </div>
 
             <div className="border-t pt-4">
