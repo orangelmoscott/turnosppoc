@@ -1,5 +1,6 @@
 "use server"
 
+import { revalidatePath } from "next/cache";
 import { requireAuthenticatedClient } from "@/utils/supabase/auth";
 import { getMonthRange } from "@/utils/dates";
 
@@ -13,34 +14,77 @@ type Vol = {
     availabilities: { day_of_week: string; start_time: string }[];
 };
 
-type Assignment = {
-    shift_id: string;
+type PlannedAssignment = {
     volunteer_id: string;
     is_captain: boolean;
 };
 
+type PlannedShift = {
+    date: string;
+    start_time: string;
+    end_time: string;
+    location_id: string;
+    assignments: PlannedAssignment[];
+};
+
 type Tracker = Record<string, { count: number; lastDay: number }>;
 
-export async function generateRoster(month: number, year: number) {
+export type GenerateRosterOptions = {
+    confirmOverwrite?: boolean;
+};
+
+export type GenerateRosterResult = {
+    success: boolean;
+    msg: string;
+    code?: 'CONFIRM_REQUIRED' | 'NO_SLOTS' | 'INVALID_PARAMS' | 'UNAUTHORIZED' | 'ERROR';
+    existingCount?: number;
+};
+
+export async function generateRoster(
+    month: number,
+    year: number,
+    options?: GenerateRosterOptions
+): Promise<GenerateRosterResult> {
     const { supabase } = await requireAuthenticatedClient();
     if (!supabase) {
-        return { success: false, msg: "No autorizado. Inicia sesión nuevamente." };
+        return { success: false, code: 'UNAUTHORIZED', msg: "No autorizado. Inicia sesión nuevamente." };
     }
 
-    // 1. FECHAS
+    // 1. VALIDAR PARÁMETROS
+    if (
+        !Number.isInteger(month) ||
+        month < 1 ||
+        month > 12 ||
+        !Number.isInteger(year) ||
+        year < 2000 ||
+        year > 2100
+    ) {
+        return { success: false, code: 'INVALID_PARAMS', msg: "Mes o año inválido." };
+    }
+
     const { startStr, endStr, daysInMonth } = getMonthRange(month, year);
 
-    const { error: deleteError } = await supabase
+    // 2. DEFENSA EN SERVIDOR: Evitar sobrescribir turnos existentes sin confirmación explícita
+    const { count: existingCount, error: countError } = await supabase
         .from('generated_shifts')
-        .delete()
+        .select('id', { count: 'exact', head: true })
         .gte('date', startStr)
         .lte('date', endStr);
 
-    if (deleteError) {
-        return { success: false, msg: "Error limpiando turnos previos: " + deleteError.message };
+    if (countError) {
+        return { success: false, code: 'ERROR', msg: "Error verificando turnos existentes: " + countError.message };
     }
 
-    // 2. DATOS
+    if ((existingCount ?? 0) > 0 && options?.confirmOverwrite !== true) {
+        return {
+            success: false,
+            code: 'CONFIRM_REQUIRED',
+            existingCount: existingCount ?? 0,
+            msg: `Ya existen ${existingCount} turnos en este mes. Confirma la sobrescritura para continuar.`,
+        };
+    }
+
+    // 3. CARGAR DATOS BASE (antes de borrar nada)
     const [
         { data: volunteers, error: volError },
         { data: slots, error: slotsError },
@@ -54,27 +98,31 @@ export async function generateRoster(month: number, year: number) {
     if (volError || slotsError || locError) {
         return {
             success: false,
+            code: 'ERROR',
             msg: volError?.message || slotsError?.message || locError?.message || "Error cargando datos",
         };
     }
 
-    if (!volunteers || !slots || !locations) return { success: false, msg: "Faltan datos base" };
+    if (!volunteers || !slots || !locations) {
+        return { success: false, code: 'ERROR', msg: "Faltan datos base" };
+    }
 
+    // 4. CALCULAR TODO EL PLAN EN MEMORIA ANTES DE BORRAR
     const tracker: Tracker = {};
     volunteers.forEach(v => { tracker[v.id] = { count: 0, lastDay: -999 }; });
 
     const daysOfWeek = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
 
-    // FUNCIÓN DE ORDENAMIENTO EQUITATIVO (La clave para el Mínimo 1 turno)
-    // Prioriza a quien tenga menos turnos. Si empatan, usa random.
+    // Prioriza a quien tenga menos turnos; desempate aleatorio
     const fairSort = (a: Vol, b: Vol) => {
         const countA = tracker[a.id].count;
         const countB = tracker[b.id].count;
-        if (countA !== countB) return countA - countB; // El que tenga menos va primero
-        return Math.random() - 0.5; // Desempate aleatorio
+        if (countA !== countB) return countA - countB;
+        return Math.random() - 0.5;
     };
 
-    // 3. BUCLE
+    const plannedShifts: PlannedShift[] = [];
+
     for (let day = 1; day <= daysInMonth; day++) {
         const dateObj = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
         const dayName = daysOfWeek[dateObj.getUTCDay()];
@@ -85,102 +133,168 @@ export async function generateRoster(month: number, year: number) {
 
         for (const slot of dailySlots) {
             const slotStart = slot.start_time.slice(0, 5);
-
-            const { data: newShift, error: insertShiftError } = await supabase
-                .from('generated_shifts')
-                .insert({
-                    date: dateStr,
-                    start_time: slot.start_time,
-                    end_time: slot.end_time,
-                    location_id: slot.location_id
-                })
-                .select()
-                .single();
-
-            if (insertShiftError || !newShift) continue;
-
             const locationName = locations.find(l => l.id === slot.location_id)?.name || "";
-            const assignments: Assignment[] = [];
+            const assignments: PlannedAssignment[] = [];
             const assignedIds: string[] = [];
             let captainFound = false;
 
             // --- FASE 1: CAPITÁN ---
-            let potentialCaptains = (volunteers as Vol[]).filter(v =>
-                v.role === 'Capitan' &&
-                checkAvailabilityStrict(v, dayName, slotStart) &&
-                checkRules(v, day, tracker, locationName)
-            );
-
-            // APLICAMOS ORDENAMIENTO EQUITATIVO
-            potentialCaptains = potentialCaptains.sort(fairSort);
+            const potentialCaptains = (volunteers as Vol[])
+                .filter(v =>
+                    v.role === 'Capitan' &&
+                    checkAvailabilityStrict(v, dayName, slotStart) &&
+                    checkRules(v, day, tracker, locationName)
+                )
+                .sort(fairSort);
 
             for (const cap of potentialCaptains) {
                 if (cap.group_id) {
                     const partner = (volunteers as Vol[]).find(v => v.group_id === cap.group_id && v.id !== cap.id);
                     if (partner && checkAvailabilityStrict(partner, dayName, slotStart) && checkRules(partner, day, tracker, locationName)) {
-                        addAssignment(assignments, assignedIds, newShift.id, cap, true);
-                        addAssignment(assignments, assignedIds, newShift.id, partner, partner.role === 'Capitan');
+                        addPlannedAssignment(assignments, assignedIds, cap, true);
+                        addPlannedAssignment(assignments, assignedIds, partner, partner.role === 'Capitan');
                         updateTracker(tracker, cap.id, partner.id, day);
                         captainFound = true;
                         break;
                     }
                 } else {
-                    addAssignment(assignments, assignedIds, newShift.id, cap, true);
+                    addPlannedAssignment(assignments, assignedIds, cap, true);
                     updateTracker(tracker, cap.id, null, day);
                     captainFound = true;
                     break;
                 }
             }
 
-            if (!captainFound) continue;
+            if (captainFound) {
+                // --- FASE 2: VOLUNTARIOS ---
+                let spotsLeft = 3 - assignments.length;
 
-            // --- FASE 2: VOLUNTARIOS ---
-            let spotsLeft = 3 - assignments.length;
+                if (spotsLeft > 0) {
+                    const candidates = (volunteers as Vol[])
+                        .filter(v =>
+                            !assignedIds.includes(v.id) &&
+                            checkAvailabilityStrict(v, dayName, slotStart) &&
+                            checkRules(v, day, tracker, locationName)
+                        )
+                        .sort(fairSort);
 
-            if (spotsLeft > 0) {
-                let candidates = (volunteers as Vol[]).filter(v =>
-                    !assignedIds.includes(v.id) &&
-                    checkAvailabilityStrict(v, dayName, slotStart) &&
-                    checkRules(v, day, tracker, locationName)
-                );
+                    for (const cand of candidates) {
+                        if (spotsLeft <= 0) break;
 
-                // APLICAMOS ORDENAMIENTO EQUITATIVO TAMBIÉN AQUÍ
-                candidates = candidates.sort(fairSort);
-
-                for (const cand of candidates) {
-                    if (spotsLeft <= 0) break;
-
-                    if (cand.group_id) {
-                        const partner = (volunteers as Vol[]).find(v => v.group_id === cand.group_id && v.id !== cand.id);
-                        if (partner && !assignedIds.includes(partner.id) && spotsLeft >= 2 && checkAvailabilityStrict(partner, dayName, slotStart) && checkRules(partner, day, tracker, locationName)) {
-                            addAssignment(assignments, assignedIds, newShift.id, cand, cand.role === 'Capitan');
-                            addAssignment(assignments, assignedIds, newShift.id, partner, partner.role === 'Capitan');
-                            updateTracker(tracker, cand.id, partner.id, day);
-                            spotsLeft -= 2;
+                        if (cand.group_id) {
+                            const partner = (volunteers as Vol[]).find(v => v.group_id === cand.group_id && v.id !== cand.id);
+                            if (partner && !assignedIds.includes(partner.id) && spotsLeft >= 2 && checkAvailabilityStrict(partner, dayName, slotStart) && checkRules(partner, day, tracker, locationName)) {
+                                addPlannedAssignment(assignments, assignedIds, cand, cand.role === 'Capitan');
+                                addPlannedAssignment(assignments, assignedIds, partner, partner.role === 'Capitan');
+                                updateTracker(tracker, cand.id, partner.id, day);
+                                spotsLeft -= 2;
+                            }
+                        } else {
+                            addPlannedAssignment(assignments, assignedIds, cand, cand.role === 'Capitan');
+                            updateTracker(tracker, cand.id, null, day);
+                            spotsLeft -= 1;
                         }
-                    } else {
-                        addAssignment(assignments, assignedIds, newShift.id, cand, cand.role === 'Capitan');
-                        updateTracker(tracker, cand.id, null, day);
-                        spotsLeft -= 1;
                     }
                 }
             }
 
-            if (assignments.length > 0) {
-                const { error: assignError } = await supabase.from('shift_assignments').insert(assignments);
-                if (assignError) {
-                    return { success: false, msg: "Error guardando asignaciones: " + assignError.message };
-                }
-            }
+            plannedShifts.push({
+                date: dateStr,
+                start_time: slot.start_time,
+                end_time: slot.end_time,
+                location_id: slot.location_id,
+                assignments,
+            });
         }
     }
 
-    return { success: true, msg: "Cuadrante generado." };
+    if (plannedShifts.length === 0) {
+        return {
+            success: false,
+            code: 'NO_SLOTS',
+            msg: "No hay horarios base configurados para generar este mes. No se borró ningún turno.",
+        };
+    }
+
+    // 5. REEMPLAZAR EN LOTE (2 inserts en lugar de decenas secuenciales)
+    const { error: deleteError } = await supabase
+        .from('generated_shifts')
+        .delete()
+        .gte('date', startStr)
+        .lte('date', endStr);
+
+    if (deleteError) {
+        return { success: false, code: 'ERROR', msg: "Error limpiando turnos previos: " + deleteError.message };
+    }
+
+    const { data: insertedShifts, error: insertShiftError } = await supabase
+        .from('generated_shifts')
+        .insert(
+            plannedShifts.map(s => ({
+                date: s.date,
+                start_time: s.start_time,
+                end_time: s.end_time,
+                location_id: s.location_id,
+            }))
+        )
+        .select('id, date, start_time, end_time, location_id');
+
+    if (insertShiftError || !insertedShifts) {
+        return {
+            success: false,
+            code: 'ERROR',
+            msg: "Error creando los nuevos turnos: " + (insertShiftError?.message || "respuesta vacía"),
+        };
+    }
+
+    // Cola por clave compuesta para asociar IDs con exactitud incluso si hubiera slots duplicados
+    const shiftIdQueues = new Map<string, string[]>();
+    const makeKey = (date: string, start: string, end: string, locId: string) =>
+        `${date}|${start.slice(0, 5)}|${end.slice(0, 5)}|${locId}`;
+
+    insertedShifts.forEach(s => {
+        const key = makeKey(s.date, s.start_time, s.end_time, s.location_id);
+        const queue = shiftIdQueues.get(key) || [];
+        queue.push(s.id);
+        shiftIdQueues.set(key, queue);
+    });
+
+    const assignmentRows: { shift_id: string; volunteer_id: string; is_captain: boolean }[] = [];
+    for (const shift of plannedShifts) {
+        const key = makeKey(shift.date, shift.start_time, shift.end_time, shift.location_id);
+        const shiftId = shiftIdQueues.get(key)?.shift();
+        if (!shiftId) continue;
+
+        for (const a of shift.assignments) {
+            assignmentRows.push({
+                shift_id: shiftId,
+                volunteer_id: a.volunteer_id,
+                is_captain: a.is_captain,
+            });
+        }
+    }
+
+    if (assignmentRows.length > 0) {
+        const { error: assignError } = await supabase.from('shift_assignments').insert(assignmentRows);
+        if (assignError) {
+            return {
+                success: false,
+                code: 'ERROR',
+                msg: "Los turnos se crearon, pero fallaron algunas asignaciones: " + assignError.message,
+            };
+        }
+    }
+
+    revalidatePath('/admin/cuadrantes');
+    return {
+        success: true,
+        msg: `Cuadrante generado correctamente (${insertedShifts.length} turnos y ${assignmentRows.length} asignaciones).`,
+    };
 }
 
 // --- HELPERS ---
-function addAssignment(list: Assignment[], ids: string[], shiftId: string, vol: Vol, isCap: boolean) {
-    list.push({ shift_id: shiftId, volunteer_id: vol.id, is_captain: isCap });
+function addPlannedAssignment(list: PlannedAssignment[], ids: string[], vol: Vol, isCap: boolean) {
+    list.push({ volunteer_id: vol.id, is_captain: isCap });
     ids.push(vol.id);
 }
 

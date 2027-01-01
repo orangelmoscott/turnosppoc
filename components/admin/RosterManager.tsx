@@ -4,9 +4,31 @@ import { createClient } from "@/utils/supabase/client";
 import { generateRoster } from "@/app/actions/generateRoster";
 import dynamic from "next/dynamic";
 import { RosterPdfDocument } from "./RosterPdfDocument";
-import { addVolunteerToShift, removeAssignment, deleteShift, getAllVolunteersForManual } from "@/app/actions/manualShiftOps";
+import GenerateSafetyModal from "./GenerateSafetyModal";
+import ShiftEditorModal, {
+    EditableShift,
+    LocationOption,
+    WeeklySlotOption,
+} from "./ShiftEditorModal";
+import {
+    addVolunteerToShift,
+    removeAssignment,
+    deleteShift,
+    getAllVolunteersForManual,
+} from "@/app/actions/manualShiftOps";
 import { formatDayName, formatLongDate, getMonthRange } from "@/utils/dates";
-import { Calendar, RefreshCw, Trash2, X, UserPlus, MapPin, Search, FileText } from "lucide-react";
+import {
+    Calendar,
+    CalendarPlus,
+    RefreshCw,
+    Trash2,
+    X,
+    UserPlus,
+    MapPin,
+    Search,
+    FileText,
+    Pencil,
+} from "lucide-react";
 
 const PDFDownloadLink = dynamic(
     () => import("@react-pdf/renderer").then((mod) => mod.PDFDownloadLink),
@@ -20,6 +42,7 @@ type Shift = {
     date: string;
     start_time: string;
     end_time: string;
+    location_id: string;
     locations: { name: string; color: string } | null;
     shift_assignments: {
         id: number;
@@ -33,18 +56,28 @@ export default function RosterManager() {
     const [month, setMonth] = useState(new Date().getMonth() + 1);
     const [year, setYear] = useState(new Date().getFullYear());
     const [shifts, setShifts] = useState<Shift[]>([]);
-    const [allVolunteersList, setAllVolunteersList] = useState<VolunteerSimple[]>([]); // Para el filtro
+    const [allVolunteersList, setAllVolunteersList] = useState<VolunteerSimple[]>([]);
+    const [locationsList, setLocationsList] = useState<LocationOption[]>([]);
+    const [weeklySlotsList, setWeeklySlotsList] = useState<WeeklySlotOption[]>([]);
     const [loading, setLoading] = useState(false);
     const [generating, setGenerating] = useState(false);
 
     // Estado Filtro
     const [filterId, setFilterId] = useState("");
 
-    // Estado Modal
+    // Estado Modal Asignación Manual
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [selectedShiftId, setSelectedShiftId] = useState<string | null>(null);
     const [candidates, setCandidates] = useState<VolunteerSimple[]>([]);
     const [selectedCandidateId, setSelectedCandidateId] = useState("");
+
+    // Estado Modal de Seguridad para Regenerar
+    const [isSafetyModalOpen, setIsSafetyModalOpen] = useState(false);
+
+    // Estado Modal Crear/Editar Turno Alternativo
+    const [isShiftEditorOpen, setIsShiftEditorOpen] = useState(false);
+    const [editingShift, setEditingShift] = useState<EditableShift | null>(null);
+    const [editorSessionKey, setEditorSessionKey] = useState(0);
 
     const fetchShifts = useCallback(async () => {
         setLoading(true);
@@ -69,7 +102,7 @@ export default function RosterManager() {
         setLoading(false);
     }, [supabase, month, year]);
 
-    // 1. CARGA INICIAL (Cargar turnos y lista de voluntarios para el filtro)
+    // 1. CARGA INICIAL (turnos, voluntarios, ubicaciones y horarios base)
     useEffect(() => {
         let active = true;
         const { startStr, endStr } = getMonthRange(month, year);
@@ -103,20 +136,93 @@ export default function RosterManager() {
                 if (data) setAllVolunteersList(data);
             });
 
+        supabase
+            .from('locations')
+            .select('id, name, color')
+            .order('created_at')
+            .then(({ data }) => {
+                if (!active) return;
+                if (data) setLocationsList(data);
+            });
+
+        supabase
+            .from('weekly_slots')
+            .select('id, day_of_week, start_time, end_time, location_id')
+            .order('start_time')
+            .then(({ data }) => {
+                if (!active) return;
+                if (data) setWeeklySlotsList(data);
+            });
+
         return () => { active = false; };
     }, [supabase, month, year]);
 
-    const handleGenerate = async () => {
-        if (!confirm("Esto BORRARÁ y regenerará los turnos de este mes. ¿Continuar?")) return;
+    const totalAssignmentsCount = useMemo(
+        () => shifts.reduce((sum, s) => sum + s.shift_assignments.length, 0),
+        [shifts]
+    );
+
+    const handleDownloadBackup = () => {
+        const backupPayload = {
+            exported_at: new Date().toISOString(),
+            month,
+            year,
+            shifts_count: shifts.length,
+            assignments_count: totalAssignmentsCount,
+            shifts,
+        };
+        const blob = new Blob([JSON.stringify(backupPayload, null, 2)], { type: "application/json" });
+        const url = window.URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.setAttribute("download", `respaldo_cuadrante_${String(month).padStart(2, "0")}_${year}.json`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        window.URL.revokeObjectURL(url);
+    };
+
+    const handleConfirmGenerate = async () => {
         setGenerating(true);
-        const res = await generateRoster(month, year);
+        const res = await generateRoster(month, year, {
+            confirmOverwrite: shifts.length > 0,
+        });
         setGenerating(false);
+
         if (res.success) {
-            alert("Cuadrante generado");
+            setIsSafetyModalOpen(false);
+            alert(res.msg);
             fetchShifts();
         } else {
             alert("Error: " + res.msg);
+            if (res.code === "CONFIRM_REQUIRED") {
+                fetchShifts();
+            }
         }
+    };
+
+    const openCreateShiftModal = () => {
+        setEditingShift(null);
+        setEditorSessionKey(prev => prev + 1);
+        setIsShiftEditorOpen(true);
+    };
+
+    const openEditShiftModal = (shift: Shift) => {
+        setEditingShift({
+            id: shift.id,
+            date: shift.date,
+            start_time: shift.start_time,
+            end_time: shift.end_time,
+            location_id: shift.location_id,
+        });
+        setEditorSessionKey(prev => prev + 1);
+        setIsShiftEditorOpen(true);
+    };
+
+    const handleShiftSaved = () => {
+        setIsShiftEditorOpen(false);
+        setEditingShift(null);
+        fetchShifts();
     };
 
     const handleDeleteShift = async (id: string) => {
@@ -157,7 +263,6 @@ export default function RosterManager() {
     };
 
     // --- LÓGICA DE FILTRADO VISUAL ---
-    // Si hay un ID en filterId, solo mostramos turnos donde aparezca esa persona
     const displayedShifts = filterId
         ? shifts.filter(s => s.shift_assignments.some(a => a.volunteer?.id === filterId))
         : shifts;
@@ -173,7 +278,7 @@ export default function RosterManager() {
         <div className="space-y-6">
             {/* Controles Superiores */}
             <div className="bg-white p-4 rounded-lg shadow space-y-4 sticky top-0 z-20 border-b">
-                <div className="flex flex-wrap gap-4 items-center justify-between">
+                <div className="flex flex-wrap gap-3 items-center justify-between">
                     {/* Selector de Fecha */}
                     <div className="flex gap-2 items-center">
                         <select value={month} onChange={e => setMonth(Number(e.target.value))} className="border rounded p-2 bg-gray-50 font-medium">
@@ -187,15 +292,28 @@ export default function RosterManager() {
                         </button>
                     </div>
 
-                    <button
-                        onClick={handleGenerate}
-                        disabled={generating}
-                        className="bg-purple-700 text-white px-4 py-2 rounded hover:bg-purple-800 font-bold shadow flex gap-2 items-center"
-                    >
-                        {generating ? 'Calculando...' : '⚡ Generar Automático'}
-                    </button>
+                    <div className="flex flex-wrap gap-2 items-center">
+                        <button
+                            type="button"
+                            onClick={openCreateShiftModal}
+                            className="bg-black text-white px-4 py-2 rounded hover:bg-gray-800 font-bold shadow flex gap-2 items-center text-sm"
+                        >
+                            <CalendarPlus size={18} />
+                            Nuevo Turno
+                        </button>
+
+                        <button
+                            type="button"
+                            onClick={() => setIsSafetyModalOpen(true)}
+                            disabled={generating}
+                            className="bg-purple-700 text-white px-4 py-2 rounded hover:bg-purple-800 font-bold shadow flex gap-2 items-center text-sm disabled:opacity-60"
+                        >
+                            {generating ? 'Calculando...' : '⚡ Generar Automático'}
+                        </button>
+                    </div>
                 </div>
-                <div className="flex items-center">
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
                     <PDFDownloadLink
                         document={<RosterPdfDocument month={month} year={year} shifts={shifts} />}
                         fileName={`Cuadrante_${month}_${year}.pdf`}
@@ -203,7 +321,7 @@ export default function RosterManager() {
                         {({ loading: pdfLoading }) => (
                             <button
                                 disabled={pdfLoading || shifts.length === 0}
-                                className={`flex items-center gap-2 px-4 py-2 rounded font-bold shadow transition ${pdfLoading || shifts.length === 0
+                                className={`flex items-center gap-2 px-4 py-2 rounded font-bold shadow transition text-sm ${pdfLoading || shifts.length === 0
                                     ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
                                     : 'bg-red-600 text-white hover:bg-red-700'
                                     }`}
@@ -213,6 +331,10 @@ export default function RosterManager() {
                             </button>
                         )}
                     </PDFDownloadLink>
+
+                    <span className="text-xs text-gray-500">
+                        {shifts.length} turnos · {totalAssignmentsCount} asignaciones
+                    </span>
                 </div>
 
                 {/* --- FILTRO POR VOLUNTARIO --- */}
@@ -263,16 +385,26 @@ export default function RosterManager() {
                             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                                 {groupedShifts[dateKey].map(shift => (
                                     <div key={shift.id} className="bg-white border rounded-lg shadow-sm overflow-hidden relative group/card hover:shadow-md transition">
+                                        <div className="absolute top-2 right-2 flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover/card:opacity-100 transition z-10">
+                                            <button
+                                                type="button"
+                                                onClick={() => openEditShiftModal(shift)}
+                                                className="bg-white text-blue-500 p-1 rounded-full shadow hover:bg-blue-50"
+                                                title="Editar fecha, hora o ubicación"
+                                            >
+                                                <Pencil size={15} />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => handleDeleteShift(shift.id)}
+                                                className="bg-white text-red-400 p-1 rounded-full shadow hover:bg-red-50"
+                                                title="Eliminar Turno"
+                                            >
+                                                <Trash2 size={15} />
+                                            </button>
+                                        </div>
 
-                                        <button
-                                            onClick={() => handleDeleteShift(shift.id)}
-                                            className="absolute top-2 right-2 bg-white text-red-400 p-1 rounded-full shadow hover:bg-red-50 opacity-0 group-hover/card:opacity-100 transition z-10"
-                                            title="Eliminar Turno"
-                                        >
-                                            <Trash2 size={16} />
-                                        </button>
-
-                                        <div className="p-3 bg-gray-50 border-b">
+                                        <div className="p-3 bg-gray-50 border-b pr-16">
                                             <div className="flex items-center gap-2 text-gray-700 font-bold">
                                                 <Calendar size={16} />
                                                 {shift.start_time.slice(0, 5)} - {shift.end_time.slice(0, 5)}
@@ -288,16 +420,14 @@ export default function RosterManager() {
                                             {shift.shift_assignments.length === 0 && <p className="text-xs text-red-500 font-bold">⚠ Turno Vacío</p>}
 
                                             {shift.shift_assignments.map(assign => (
-
                                                 <div key={assign.id} className={`flex justify-between items-center text-sm p-1 rounded ${assign.volunteer?.id === filterId ? 'bg-yellow-100 ring-1 ring-yellow-300' : ''} group/item`}>
-
                                                     <div className="flex items-center gap-2">
                                                         <div className={`w-2 h-2 rounded-full ${assign.is_captain ? 'bg-purple-600' : 'bg-green-500'}`}></div>
                                                         <span className={assign.is_captain ? 'font-bold text-gray-800' : 'text-gray-600'}>
                                                             {assign.volunteer?.full_name}
                                                         </span>
                                                     </div>
-                                                    <button onClick={() => handleRemoveAssignment(assign.id)} className="text-gray-300 hover:text-red-500 opacity-0 group-hover/item:opacity-100 transition"><X size={14} /></button>
+                                                    <button onClick={() => handleRemoveAssignment(assign.id)} className="text-gray-300 hover:text-red-500 opacity-100 md:opacity-0 md:group-hover/item:opacity-100 transition"><X size={14} /></button>
                                                 </div>
                                             ))}
 
@@ -315,6 +445,38 @@ export default function RosterManager() {
                     );
                 })}
             </div>
+
+            {/* MODAL DE SEGURIDAD PARA GENERAR AUTOMÁTICO */}
+            <GenerateSafetyModal
+                key={`safety-${month}-${year}-${shifts.length}-${isSafetyModalOpen ? 1 : 0}`}
+                isOpen={isSafetyModalOpen}
+                onClose={() => setIsSafetyModalOpen(false)}
+                onConfirm={handleConfirmGenerate}
+                onDownloadBackup={handleDownloadBackup}
+                generating={generating}
+                month={month}
+                year={year}
+                shiftsCount={shifts.length}
+                assignmentsCount={totalAssignmentsCount}
+            />
+
+            {/* MODAL CREAR / EDITAR TURNO ALTERNATIVO */}
+            <ShiftEditorModal
+                key={`shift-editor-${editorSessionKey}`}
+                isOpen={isShiftEditorOpen}
+                onClose={() => {
+                    setIsShiftEditorOpen(false);
+                    setEditingShift(null);
+                }}
+                onSaved={handleShiftSaved}
+                month={month}
+                year={year}
+                locations={locationsList}
+                weeklySlots={weeklySlotsList}
+                volunteers={allVolunteersList}
+                existingShifts={shifts}
+                editingShift={editingShift}
+            />
 
             {/* MODAL MANUAL - MUESTRA TODOS */}
             {isModalOpen && (
