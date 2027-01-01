@@ -1,6 +1,7 @@
 "use server"
 
-import { createClient } from "@/utils/supabase/server";
+import { requireAuthenticatedClient } from "@/utils/supabase/auth";
+import { getMonthRange } from "@/utils/dates";
 
 // --- TIPOS ---
 type Vol = {
@@ -18,25 +19,49 @@ type Assignment = {
     is_captain: boolean;
 };
 
+type Tracker = Record<string, { count: number; lastDay: number }>;
+
 export async function generateRoster(month: number, year: number) {
-    const supabase = await createClient();
+    const { supabase } = await requireAuthenticatedClient();
+    if (!supabase) {
+        return { success: false, msg: "No autorizado. Inicia sesión nuevamente." };
+    }
 
     // 1. FECHAS
-    const daysInMonth = new Date(year, month, 0).getDate();
-    const startStr = `${year}-${String(month).padStart(2, '0')}-01`;
-    const endStr = `${year}-${String(month).padStart(2, '0')}-${daysInMonth}`;
+    const { startStr, endStr, daysInMonth } = getMonthRange(month, year);
 
-    await supabase.from('generated_shifts').delete().gte('date', startStr).lte('date', endStr);
+    const { error: deleteError } = await supabase
+        .from('generated_shifts')
+        .delete()
+        .gte('date', startStr)
+        .lte('date', endStr);
+
+    if (deleteError) {
+        return { success: false, msg: "Error limpiando turnos previos: " + deleteError.message };
+    }
 
     // 2. DATOS
-    const { data: volunteers } = await supabase.from('volunteers').select('*, availabilities(*)');
-    const { data: slots } = await supabase.from('weekly_slots').select('*');
-    const { data: locations } = await supabase.from('locations').select('*');
+    const [
+        { data: volunteers, error: volError },
+        { data: slots, error: slotsError },
+        { data: locations, error: locError },
+    ] = await Promise.all([
+        supabase.from('volunteers').select('*, availabilities(*)'),
+        supabase.from('weekly_slots').select('*'),
+        supabase.from('locations').select('*'),
+    ]);
+
+    if (volError || slotsError || locError) {
+        return {
+            success: false,
+            msg: volError?.message || slotsError?.message || locError?.message || "Error cargando datos",
+        };
+    }
 
     if (!volunteers || !slots || !locations) return { success: false, msg: "Faltan datos base" };
 
-    const tracker: Record<string, { count: number, lastDay: number }> = {};
-    volunteers.forEach(v => tracker[v.id] = { count: 0, lastDay: -999 });
+    const tracker: Tracker = {};
+    volunteers.forEach(v => { tracker[v.id] = { count: 0, lastDay: -999 }; });
 
     const daysOfWeek = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
 
@@ -61,18 +86,22 @@ export async function generateRoster(month: number, year: number) {
         for (const slot of dailySlots) {
             const slotStart = slot.start_time.slice(0, 5);
 
-            const { data: newShift } = await supabase.from('generated_shifts').insert({
-                date: dateStr,
-                start_time: slot.start_time,
-                end_time: slot.end_time,
-                location_id: slot.location_id
-            }).select().single();
+            const { data: newShift, error: insertShiftError } = await supabase
+                .from('generated_shifts')
+                .insert({
+                    date: dateStr,
+                    start_time: slot.start_time,
+                    end_time: slot.end_time,
+                    location_id: slot.location_id
+                })
+                .select()
+                .single();
 
-            if (!newShift) continue;
+            if (insertShiftError || !newShift) continue;
 
             const locationName = locations.find(l => l.id === slot.location_id)?.name || "";
             const assignments: Assignment[] = [];
-            let assignedIds: string[] = [];
+            const assignedIds: string[] = [];
             let captainFound = false;
 
             // --- FASE 1: CAPITÁN ---
@@ -138,7 +167,10 @@ export async function generateRoster(month: number, year: number) {
             }
 
             if (assignments.length > 0) {
-                await supabase.from('shift_assignments').insert(assignments);
+                const { error: assignError } = await supabase.from('shift_assignments').insert(assignments);
+                if (assignError) {
+                    return { success: false, msg: "Error guardando asignaciones: " + assignError.message };
+                }
             }
         }
     }
@@ -146,13 +178,13 @@ export async function generateRoster(month: number, year: number) {
     return { success: true, msg: "Cuadrante generado." };
 }
 
-// --- HELPERS (Igual que antes) ---
+// --- HELPERS ---
 function addAssignment(list: Assignment[], ids: string[], shiftId: string, vol: Vol, isCap: boolean) {
     list.push({ shift_id: shiftId, volunteer_id: vol.id, is_captain: isCap });
     ids.push(vol.id);
 }
 
-function updateTracker(tracker: any, id1: string, id2: string | null, day: number) {
+function updateTracker(tracker: Tracker, id1: string, id2: string | null, day: number) {
     if (tracker[id1]) { tracker[id1].count++; tracker[id1].lastDay = day; }
     if (id2 && tracker[id2]) { tracker[id2].count++; tracker[id2].lastDay = day; }
 }
@@ -165,7 +197,7 @@ function checkAvailabilityStrict(vol: Vol, targetDayName: string, targetTime: st
     });
 }
 
-function checkRules(vol: Vol, currentDayNum: number, tracker: any, locName: string) {
+function checkRules(vol: Vol, currentDayNum: number, tracker: Tracker, locName: string) {
     const stats = tracker[vol.id];
     if (!stats) return false;
     if (stats.count >= 4) return false; // Max 4

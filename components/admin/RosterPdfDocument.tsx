@@ -1,7 +1,7 @@
-/* eslint-disable jsx-a11y/alt-text */
 "use client"
 import React from 'react';
-import { Page, Text, View, Document, StyleSheet, Font } from '@react-pdf/renderer';
+import { Page, Text, View, Document, StyleSheet } from '@react-pdf/renderer';
+import { formatShortNumericDate, getDayNameMondayFirst, getMonthName } from '@/utils/dates';
 
 // --- ESTILOS DEL PDF ---
 const styles = StyleSheet.create({
@@ -32,7 +32,7 @@ const styles = StyleSheet.create({
     infoCol: { width: 80, backgroundColor: '#f0f0f0', justifyContent: 'center' },
 });
 
-// Colores según tus imágenes
+// Colores por día
 const DAY_COLORS: Record<string, string> = {
     'Lunes': '#40E0D0',     // Turquesa
     'Martes': '#4169E1',    // Azul Real
@@ -43,15 +43,29 @@ const DAY_COLORS: Record<string, string> = {
     'Domingo': '#FF4500',   // Naranja Rojizo
 };
 
-// Tipos de datos (igual que en tu proyecto)
 type Shift = {
-    id: string; date: string; start_time: string; end_time: string;
+    id: string;
+    date: string;
+    start_time: string;
+    end_time: string;
     locations: { name: string } | null;
     shift_assignments: {
         id: number;
         is_captain: boolean;
         volunteer: { full_name: string };
     }[];
+};
+
+type OrganizedRow = {
+    start: string;
+    end: string;
+    location?: string;
+    shiftsByDate: Record<string, Shift | undefined>;
+};
+
+type OrganizedDay = {
+    dates: string[];
+    rows: OrganizedRow[];
 };
 
 interface Props {
@@ -61,32 +75,18 @@ interface Props {
 }
 
 export const RosterPdfDocument = ({ month, year, shifts }: Props) => {
-
-    // 1. LÓGICA DE AGRUPACIÓN (Transformar lista plana a Tabla por Días)
     const daysOfWeek = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'];
-
-    // Estructura: { 'Lunes': { dates: ['2025-12-01', ...], slots: [ {time, location, shiftsByDate} ] } }
-    const organizedData: any = {};
+    const organizedData: Record<string, OrganizedDay> = {};
 
     daysOfWeek.forEach(day => {
-        // Filtrar turnos de este día de la semana
-        const dayShifts = shifts.filter(s => {
-            const date = new Date(s.date);
-            // Ajuste UTC para obtener el día correcto
-            const dayIndex = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())).getUTCDay();
-            // 0=Domingo, 1=Lunes... El array daysOfWeek empieza en Lunes(0) para visualización
-            // Mapeo manual: Domingo(0) -> 6, Lunes(1) -> 0
-            const correctedIndex = dayIndex === 0 ? 6 : dayIndex - 1;
-            return daysOfWeek[correctedIndex] === day;
-        });
-
+        const dayShifts = shifts.filter(s => getDayNameMondayFirst(s.date) === day);
         if (dayShifts.length === 0) return;
 
         // Obtener todas las fechas únicas de este día en el mes (Columnas)
         const uniqueDates = Array.from(new Set(dayShifts.map(s => s.date))).sort();
 
         // Identificar "Tipos de Turno" (Filas: Misma hora y lugar)
-        const uniqueSlots = new Map();
+        const uniqueSlots = new Map<string, { start: string; end: string; location?: string }>();
         dayShifts.forEach(s => {
             const key = `${s.start_time}-${s.locations?.name || 'Gen'}`;
             if (!uniqueSlots.has(key)) {
@@ -95,12 +95,11 @@ export const RosterPdfDocument = ({ month, year, shifts }: Props) => {
         });
 
         // Construir filas
-        const rows: any[] = [];
-        uniqueSlots.forEach((slotInfo, key) => {
-            const rowData: any = { ...slotInfo, shiftsByDate: {} };
+        const rows: OrganizedRow[] = [];
+        uniqueSlots.forEach((slotInfo) => {
+            const rowData: OrganizedRow = { ...slotInfo, shiftsByDate: {} };
 
             uniqueDates.forEach(date => {
-                // Buscar el turno específico para esta fecha y este slot
                 const match = dayShifts.find(s =>
                     s.date === date &&
                     s.start_time === slotInfo.start &&
@@ -117,8 +116,7 @@ export const RosterPdfDocument = ({ month, year, shifts }: Props) => {
         organizedData[day] = { dates: uniqueDates, rows };
     });
 
-    // Formatear mes
-    const monthName = new Date(year, month - 1).toLocaleString('es-ES', { month: 'long' }).toUpperCase();
+    const monthName = getMonthName(month, year).toUpperCase();
 
     return (
         <Document>
@@ -146,14 +144,14 @@ export const RosterPdfDocument = ({ month, year, shifts }: Props) => {
                                 {data.dates.map((date: string) => (
                                     <View key={date} style={[styles.headerCell, { flexGrow: 1, flexBasis: 0 }]}>
                                         <Text style={styles.dateText}>
-                                            {new Date(date).getDate()}/{new Date(date).getMonth() + 1}/{new Date(date).getFullYear()}
+                                            {formatShortNumericDate(date)}
                                         </Text>
                                     </View>
                                 ))}
                             </View>
 
                             {/* FILAS DE DATOS */}
-                            {data.rows.map((row: any, idx: number) => (
+                            {data.rows.map((row, idx) => (
                                 <View key={idx} style={styles.tableRow}>
                                     {/* Celda Info (Izquierda) */}
                                     <View style={[styles.headerCell, styles.infoCol]}>
@@ -170,16 +168,15 @@ export const RosterPdfDocument = ({ month, year, shifts }: Props) => {
                                                     <View>
                                                         {/* Capitanes Primero */}
                                                         {shift.shift_assignments
-                                                            .filter((a: any) => a.is_captain)
-                                                            .map((a: any) => (
+                                                            .filter(a => a.is_captain)
+                                                            .map(a => (
                                                                 a.id !== null && <Text key={a.id} style={styles.captainName}>{a.volunteer?.full_name}</Text>
-
                                                             ))
                                                         }
                                                         {/* Voluntarios Después */}
                                                         {shift.shift_assignments
-                                                            .filter((a: any) => !a.is_captain)
-                                                            .map((a: any) => (
+                                                            .filter(a => !a.is_captain)
+                                                            .map(a => (
                                                                 <Text key={a.id} style={styles.volunteerName}>{a.volunteer?.full_name}</Text>
                                                             ))
                                                         }

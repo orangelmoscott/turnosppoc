@@ -1,7 +1,25 @@
 "use client"
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { createClient } from "@/utils/supabase/client";
+import { formatDayName, formatLongDate, getMonthRange } from "@/utils/dates";
 import { Calendar, Search, MapPin, CalendarPlus, Download } from "lucide-react";
+
+const ICS_DOMAIN = "turnosppoc.onrender.com";
+const ICS_TIMEZONE = "Europe/Madrid";
+
+function escapeIcsText(value: string): string {
+    return value
+        .replace(/\\/g, "\\\\")
+        .replace(/;/g, "\\;")
+        .replace(/,/g, "\\,")
+        .replace(/\r?\n/g, "\\n");
+}
+
+type ShiftAssignment = {
+    id: number;
+    volunteer: { id: string; full_name: string; role: string; group_id: string };
+    is_captain: boolean;
+};
 
 type Shift = {
     id: string;
@@ -9,114 +27,130 @@ type Shift = {
     start_time: string;
     end_time: string;
     locations: { name: string; color: string } | null;
-    shift_assignments: {
-        id: number;
-        volunteer: { id: string; full_name: string; role: string; group_id: string };
-        is_captain: boolean;
-    }[];
+    shift_assignments: ShiftAssignment[];
 };
 
 export default function PublicRosterViewer() {
-    const supabase = createClient();
+    const supabase = useMemo(() => createClient(), []);
 
-    // CAMBIO: Obtener mes y año actual de forma explícita
     const today = new Date();
-    const currentMonth = today.getMonth() + 1; // getMonth() devuelve 0-11, sumamos 1 para 1-12
+    const currentMonth = today.getMonth() + 1;
     const currentYear = today.getFullYear();
 
     const [month, setMonth] = useState(currentMonth);
     const [year, setYear] = useState(currentYear);
     const [shifts, setShifts] = useState<Shift[]>([]);
-    const [volunteersList, setVolunteersList] = useState<{ id: string, full_name: string }[]>([]);
+    const [volunteersList, setVolunteersList] = useState<{ id: string; full_name: string }[]>([]);
     const [loading, setLoading] = useState(true);
     const [filterId, setFilterId] = useState("");
 
-    // Función para descargar ICS
+    // Función para descargar ICS (RFC 5545 con zona horaria Europe/Madrid)
     const downloadICS = () => {
         if (!filterId) return alert("Primero selecciona tu nombre en el buscador.");
 
-        const myShifts = shifts.filter(s => s.shift_assignments.some(a => a.volunteer.id === filterId));
+        const myShifts = shifts.filter(s => s.shift_assignments.some(a => a.volunteer?.id === filterId));
 
         if (myShifts.length === 0) return alert("No tienes turnos asignados este mes.");
 
-        let icsContent = `BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//GestorTurnos//NONSGML v1.0//EN\nCALSCALE:GREGORIAN\nMETHOD:PUBLISH\n`;
+        const lines: string[] = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            `PRODID:-//TurnosPPOC//Cuadrante v1.0//ES`,
+            "CALSCALE:GREGORIAN",
+            "METHOD:PUBLISH",
+            `X-WR-TIMEZONE:${ICS_TIMEZONE}`,
+            "BEGIN:VTIMEZONE",
+            `TZID:${ICS_TIMEZONE}`,
+            "BEGIN:DAYLIGHT",
+            "TZOFFSETFROM:+0100",
+            "TZOFFSETTO:+0200",
+            "TZNAME:CEST",
+            "DTSTART:19700329T020000",
+            "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU",
+            "END:DAYLIGHT",
+            "BEGIN:STANDARD",
+            "TZOFFSETFROM:+0200",
+            "TZOFFSETTO:+0100",
+            "TZNAME:CET",
+            "DTSTART:19701025T030000",
+            "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU",
+            "END:STANDARD",
+            "END:VTIMEZONE",
+        ];
+
+        const dtStamp = new Date().toISOString().replace(/[-:.]/g, "").slice(0, 15) + "Z";
 
         myShifts.forEach(shift => {
-            const assignment = shift.shift_assignments.find(a => a.volunteer.id === filterId);
+            const assignment = shift.shift_assignments.find(a => a.volunteer?.id === filterId);
             const role = assignment?.is_captain ? "CAPITÁN" : "VOLUNTARIO";
 
-            const dateClean = shift.date.replace(/-/g, '');
-            const startClean = shift.start_time.replace(/:/g, '').slice(0, 6);
-            const endClean = shift.end_time.replace(/:/g, '').slice(0, 6);
+            const dateClean = shift.date.replace(/-/g, "");
+            const startClean = shift.start_time.replace(/:/g, "").slice(0, 6).padEnd(6, "0");
+            const endClean = shift.end_time.replace(/:/g, "").slice(0, 6).padEnd(6, "0");
 
             const startDT = `${dateClean}T${startClean}`;
             const endDT = `${dateClean}T${endClean}`;
 
             const location = shift.locations?.name || "Ubicación General";
             const summary = `Turno Voluntariado (${role})`;
-            const description = `Rol: ${role}\\nUbicación: ${location}\\nRecuerda llegar puntual.`;
+            const description = `Rol: ${role}\nUbicación: ${location}\nRecuerda llegar puntual.`;
 
-            icsContent += `BEGIN:VEVENT\n`;
-            icsContent += `UID:${shift.id}-${filterId}@tudominio.com\n`;
-            icsContent += `DTSTAMP:${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}Z\n`;
-            icsContent += `DTSTART:${startDT}\n`;
-            icsContent += `DTEND:${endDT}\n`;
-            icsContent += `SUMMARY:${summary}\n`;
-            icsContent += `DESCRIPTION:${description}\n`;
-            icsContent += `LOCATION:${location}\n`;
-
-            icsContent += `BEGIN:VALARM\n`;
-            icsContent += `TRIGGER:-P1D\n`;
-            icsContent += `ACTION:DISPLAY\n`;
-            icsContent += `DESCRIPTION:Recordatorio de Turno Mañana\n`;
-            icsContent += `END:VALARM\n`;
-
-            icsContent += `END:VEVENT\n`;
+            lines.push(
+                "BEGIN:VEVENT",
+                `UID:${shift.id}-${filterId}@${ICS_DOMAIN}`,
+                `DTSTAMP:${dtStamp}`,
+                `DTSTART;TZID=${ICS_TIMEZONE}:${startDT}`,
+                `DTEND;TZID=${ICS_TIMEZONE}:${endDT}`,
+                `SUMMARY:${escapeIcsText(summary)}`,
+                `DESCRIPTION:${escapeIcsText(description)}`,
+                `LOCATION:${escapeIcsText(location)}`,
+                "BEGIN:VALARM",
+                "TRIGGER:-P1D",
+                "ACTION:DISPLAY",
+                "DESCRIPTION:Recordatorio de Turno Mañana",
+                "END:VALARM",
+                "END:VEVENT"
+            );
         });
 
-        icsContent += `END:VCALENDAR`;
+        lines.push("END:VCALENDAR");
 
-        const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
-        const link = document.createElement('a');
-        link.href = window.URL.createObjectURL(blob);
-        link.setAttribute('download', `mis_turnos_${month}_${year}.ics`);
+        const blob = new Blob([lines.join("\r\n") + "\r\n"], { type: "text/calendar;charset=utf-8" });
+        const url = window.URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.setAttribute("download", `mis_turnos_${month}_${year}.ics`);
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+        window.URL.revokeObjectURL(url);
     };
 
-    const generateGoogleCalendarUrl = (shift: Shift, myAssignment?: any) => {
-        const dateClean = shift.date.replace(/-/g, '');
-        const startClean = shift.start_time.replace(/:/g, '').slice(0, 6);
-        const endClean = shift.end_time.replace(/:/g, '').slice(0, 6);
+    const generateGoogleCalendarUrl = (shift: Shift, myAssignment?: ShiftAssignment | null) => {
+        const dateClean = shift.date.replace(/-/g, "");
+        const startClean = shift.start_time.replace(/:/g, "").slice(0, 6).padEnd(6, "0");
+        const endClean = shift.end_time.replace(/:/g, "").slice(0, 6).padEnd(6, "0");
         const title = encodeURIComponent("Turno Voluntariado");
         const location = encodeURIComponent(shift.locations?.name || "General");
-        let details = `Turno asignado.\nRol: ${myAssignment?.is_captain ? 'CAPITÁN' : 'VOLUNTARIO'}`;
+        const details = `Turno asignado.\nRol: ${myAssignment?.is_captain ? "CAPITÁN" : "VOLUNTARIO"}`;
 
-        return `https://www.google.com/calendar/render?action=TEMPLATE&text=${title}&dates=${dateClean}T${startClean}/${dateClean}T${endClean}&details=${encodeURIComponent(details)}&location=${location}&sf=true&output=xml`;
+        return `https://www.google.com/calendar/render?action=TEMPLATE&text=${title}&dates=${dateClean}T${startClean}/${dateClean}T${endClean}&ctz=${encodeURIComponent(ICS_TIMEZONE)}&details=${encodeURIComponent(details)}&location=${location}&sf=true&output=xml`;
     };
 
     useEffect(() => {
         const loadVolunteers = async () => {
-            const { data } = await supabase.from('volunteers').select('id, full_name').order('full_name');
+            const { data } = await supabase.from("volunteers").select("id, full_name").order("full_name");
             if (data) setVolunteersList(data);
         };
         loadVolunteers();
-    }, []);
+    }, [supabase]);
 
     useEffect(() => {
-        fetchShifts();
-    }, [month, year]);
+        let active = true;
+        const { startStr, endStr } = getMonthRange(month, year);
 
-    const fetchShifts = async () => {
-        setLoading(true);
-        const startStr = `${year}-${String(month).padStart(2, '0')}-01`;
-        // Calcular el último día del mes correctamente
-        const lastDay = new Date(year, month, 0).getDate();
-        const endStr = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
-
-        const { data } = await supabase
-            .from('generated_shifts')
+        supabase
+            .from("generated_shifts")
             .select(`
                 *,
                 locations (name, color),
@@ -125,14 +159,18 @@ export default function PublicRosterViewer() {
                     volunteer:volunteers (id, full_name, role, group_id)
                 )
             `)
-            .gte('date', startStr)
-            .lte('date', endStr)
-            .order('date', { ascending: true })
-            .order('start_time');
+            .gte("date", startStr)
+            .lte("date", endStr)
+            .order("date", { ascending: true })
+            .order("start_time")
+            .then(({ data }) => {
+                if (!active) return;
+                setShifts((data as unknown as Shift[]) || []);
+                setLoading(false);
+            });
 
-        setShifts(data as any || []);
-        setLoading(false);
-    };
+        return () => { active = false; };
+    }, [supabase, month, year]);
 
     const displayedShifts = filterId
         ? shifts.filter(s => s.shift_assignments.some(a => a.volunteer?.id === filterId))
@@ -151,12 +189,11 @@ export default function PublicRosterViewer() {
                 <div className="flex gap-2 items-center">
                     <select value={month} onChange={e => setMonth(Number(e.target.value))} className="border rounded-lg p-2 bg-gray-50 font-medium text-gray-700 outline-none">
                         {Array.from({ length: 12 }, (_, i) => (
-                            <option key={i} value={i + 1}>{new Date(0, i).toLocaleString('es', { month: 'long' }).toUpperCase()}</option>
+                            <option key={i} value={i + 1}>{new Date(Date.UTC(2024, i, 1)).toLocaleString("es-ES", { month: "long", timeZone: "UTC" }).toUpperCase()}</option>
                         ))}
                     </select>
                     <input type="number" value={year} onChange={e => setYear(Number(e.target.value))} className="border rounded-lg p-2 w-20 bg-gray-50 font-medium text-gray-700" />
 
-                    {/* NUEVO: Botón para volver al mes actual */}
                     {(month !== currentMonth || year !== currentYear) && (
                         <button
                             onClick={() => {
@@ -209,9 +246,8 @@ export default function PublicRosterViewer() {
                 )}
 
                 {Object.keys(groupedShifts).map(dateKey => {
-                    const dateObj = new Date(dateKey);
-                    const dayName = dateObj.toLocaleDateString('es-ES', { weekday: 'long' });
-                    const formattedDate = dateObj.toLocaleDateString('es-ES', { day: 'numeric', month: 'long' });
+                    const dayName = formatDayName(dateKey);
+                    const formattedDate = formatLongDate(dateKey);
 
                     return (
                         <div key={dateKey} className="animate-in fade-in slide-in-from-bottom-2 duration-500">
@@ -225,7 +261,7 @@ export default function PublicRosterViewer() {
                                     const myAssignment = filterId ? shift.shift_assignments.find(a => a.volunteer?.id === filterId) : null;
 
                                     return (
-                                        <div key={shift.id} className={`bg-white border rounded-xl shadow-sm overflow-hidden hover:shadow-md transition duration-200 ${myAssignment ? 'ring-2 ring-blue-500 border-transparent' : 'border-gray-200'}`}>
+                                        <div key={shift.id} className={`bg-white border rounded-xl shadow-sm overflow-hidden hover:shadow-md transition duration-200 ${myAssignment ? "ring-2 ring-blue-500 border-transparent" : "border-gray-200"}`}>
 
                                             <div className="p-3 bg-gray-50/80 border-b flex justify-between items-start">
                                                 <div className="flex items-center gap-2 text-gray-800 font-bold">
@@ -233,7 +269,7 @@ export default function PublicRosterViewer() {
                                                     {shift.start_time.slice(0, 5)} - {shift.end_time.slice(0, 5)}
                                                 </div>
                                                 {shift.locations && (
-                                                    <div className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full text-white shadow-sm" style={{ backgroundColor: shift.locations.color || '#666' }}>
+                                                    <div className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full text-white shadow-sm" style={{ backgroundColor: shift.locations.color || "#666" }}>
                                                         <MapPin size={10} /> {shift.locations.name}
                                                     </div>
                                                 )}
@@ -243,14 +279,14 @@ export default function PublicRosterViewer() {
                                                 {shift.shift_assignments.map(assign => {
                                                     const isMe = assign.volunteer?.id === filterId;
                                                     return (
-                                                        <div key={assign.id} className={`flex items-center gap-2 text-sm p-1.5 rounded-lg ${isMe ? 'bg-blue-50 ring-1 ring-blue-200 font-bold text-blue-900' : ''}`}>
-                                                            <div className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${assign.is_captain ? 'bg-purple-600' : 'bg-green-500'}`} />
-                                                            <span className={`truncate ${assign.is_captain ? 'text-gray-900' : 'text-gray-600'}`}>
+                                                        <div key={assign.id} className={`flex items-center gap-2 text-sm p-1.5 rounded-lg ${isMe ? "bg-blue-50 ring-1 ring-blue-200 font-bold text-blue-900" : ""}`}>
+                                                            <div className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${assign.is_captain ? "bg-purple-600" : "bg-green-500"}`} />
+                                                            <span className={`truncate ${assign.is_captain ? "text-gray-900" : "text-gray-600"}`}>
                                                                 {assign.volunteer?.full_name}
                                                             </span>
                                                             {assign.is_captain && <span className="text-[10px] text-purple-600 border border-purple-200 px-1 rounded ml-auto">CAP</span>}
                                                         </div>
-                                                    )
+                                                    );
                                                 })}
                                             </div>
 
@@ -267,7 +303,7 @@ export default function PublicRosterViewer() {
                                             </div>
 
                                         </div>
-                                    )
+                                    );
                                 })}
                             </div>
                         </div>

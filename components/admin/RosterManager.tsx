@@ -1,11 +1,17 @@
 "use client"
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { createClient } from "@/utils/supabase/client";
 import { generateRoster } from "@/app/actions/generateRoster";
 import dynamic from "next/dynamic";
 import { RosterPdfDocument } from "./RosterPdfDocument";
 import { addVolunteerToShift, removeAssignment, deleteShift, getAllVolunteersForManual } from "@/app/actions/manualShiftOps";
-import { Calendar, RefreshCw, Trash2, Plus, X, UserPlus, MapPin, Search, FileText } from "lucide-react";
+import { formatDayName, formatLongDate, getMonthRange } from "@/utils/dates";
+import { Calendar, RefreshCw, Trash2, X, UserPlus, MapPin, Search, FileText } from "lucide-react";
+
+const PDFDownloadLink = dynamic(
+    () => import("@react-pdf/renderer").then((mod) => mod.PDFDownloadLink),
+    { ssr: false, loading: () => <p className="text-sm text-gray-500">Cargando PDF...</p> }
+);
 
 // Tipos
 type VolunteerSimple = { id: string; full_name: string; role: string; group_id: string | null };
@@ -23,7 +29,7 @@ type Shift = {
 };
 
 export default function RosterManager() {
-    const supabase = createClient();
+    const supabase = useMemo(() => createClient(), []);
     const [month, setMonth] = useState(new Date().getMonth() + 1);
     const [year, setYear] = useState(new Date().getFullYear());
     const [shifts, setShifts] = useState<Shift[]>([]);
@@ -37,27 +43,12 @@ export default function RosterManager() {
     // Estado Modal
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [selectedShiftId, setSelectedShiftId] = useState<string | null>(null);
-    const [candidates, setCandidates] = useState<any[]>([]);
+    const [candidates, setCandidates] = useState<VolunteerSimple[]>([]);
     const [selectedCandidateId, setSelectedCandidateId] = useState("");
 
-    // 1. CARGA INICIAL (Cargar turnos y lista de voluntarios para el filtro)
-    useEffect(() => {
-        fetchShifts();
-        loadVolunteersList();
-    }, [month, year]); // Se ejecuta al montar y si cambia mes/año
-
-    const loadVolunteersList = async () => {
-        const { data } = await supabase.from('volunteers').select('id, full_name, role, group_id').order('full_name');
-
-        if (data) setAllVolunteersList(data);
-    };
-
-    const fetchShifts = async () => {
+    const fetchShifts = useCallback(async () => {
         setLoading(true);
-        const startStr = `${year}-${String(month).padStart(2, '0')}-01`;
-        // Calcular el último día del mes correctamente
-        const lastDay = new Date(year, month, 0).getDate();
-        const endStr = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+        const { startStr, endStr } = getMonthRange(month, year);
 
         const { data } = await supabase
             .from('generated_shifts')
@@ -74,10 +65,46 @@ export default function RosterManager() {
             .order('date', { ascending: true })
             .order('start_time');
 
-        setShifts(data as any || []);
+        setShifts((data as unknown as Shift[]) || []);
         setLoading(false);
+    }, [supabase, month, year]);
 
-    };
+    // 1. CARGA INICIAL (Cargar turnos y lista de voluntarios para el filtro)
+    useEffect(() => {
+        let active = true;
+        const { startStr, endStr } = getMonthRange(month, year);
+
+        supabase
+            .from('generated_shifts')
+            .select(`
+                *,
+                locations (name, color),
+                shift_assignments (
+                    id, is_captain,
+                    volunteer:volunteers (id, full_name, role, group_id)
+                )
+            `)
+            .gte('date', startStr)
+            .lte('date', endStr)
+            .order('date', { ascending: true })
+            .order('start_time')
+            .then(({ data }) => {
+                if (!active) return;
+                setShifts((data as unknown as Shift[]) || []);
+                setLoading(false);
+            });
+
+        supabase
+            .from('volunteers')
+            .select('id, full_name, role, group_id')
+            .order('full_name')
+            .then(({ data }) => {
+                if (!active) return;
+                if (data) setAllVolunteersList(data);
+            });
+
+        return () => { active = false; };
+    }, [supabase, month, year]);
 
     const handleGenerate = async () => {
         if (!confirm("Esto BORRARÁ y regenerará los turnos de este mes. ¿Continuar?")) return;
@@ -94,41 +121,45 @@ export default function RosterManager() {
 
     const handleDeleteShift = async (id: string) => {
         if (!confirm("¿Borrar este turno completo?")) return;
-        await deleteShift(id);
+        const res = await deleteShift(id);
+        if (!res.success) return alert("Error: " + res.msg);
         fetchShifts();
     };
 
     const handleRemoveAssignment = async (id: number) => {
         if (!confirm("¿Quitar voluntario?")) return;
-        await removeAssignment(id);
+        const res = await removeAssignment(id);
+        if (!res.success) return alert("Error: " + res.msg);
         fetchShifts();
     };
 
     const openAddModal = async (shiftId: string) => {
         setSelectedShiftId(shiftId);
+        setSelectedCandidateId("");
         setIsModalOpen(true);
         setCandidates([]);
-        // Usamos la nueva función que trae TODOS
-        const all = await getAllVolunteersForManual(shiftId);
-        setCandidates(all);
+        const res = await getAllVolunteersForManual(shiftId);
+        if (!res.success) {
+            alert("Error: " + res.msg);
+            setIsModalOpen(false);
+            return;
+        }
+        setCandidates(res.data);
     };
-
-    const PDFDownloadLink = dynamic(
-        () => import("@react-pdf/renderer").then((mod) => mod.PDFDownloadLink),
-        { ssr: false, loading: () => <p>Cargando PDF...</p> }
-    );
 
     const handleAddVolunteer = async () => {
         if (!selectedShiftId || !selectedCandidateId) return;
-        await addVolunteerToShift(selectedShiftId, selectedCandidateId);
+        const res = await addVolunteerToShift(selectedShiftId, selectedCandidateId);
+        if (!res.success) return alert("Error: " + res.msg);
         setIsModalOpen(false);
+        setSelectedCandidateId("");
         fetchShifts();
     };
 
     // --- LÓGICA DE FILTRADO VISUAL ---
     // Si hay un ID en filterId, solo mostramos turnos donde aparezca esa persona
     const displayedShifts = filterId
-        ? shifts.filter(s => s.shift_assignments.some(a => a.volunteer.id === filterId))
+        ? shifts.filter(s => s.shift_assignments.some(a => a.volunteer?.id === filterId))
         : shifts;
 
     // Agrupación por días
@@ -147,7 +178,7 @@ export default function RosterManager() {
                     <div className="flex gap-2 items-center">
                         <select value={month} onChange={e => setMonth(Number(e.target.value))} className="border rounded p-2 bg-gray-50 font-medium">
                             {Array.from({ length: 12 }, (_, i) => (
-                                <option key={i} value={i + 1}>{new Date(0, i).toLocaleString('es', { month: 'long' }).toUpperCase()}</option>
+                                <option key={i} value={i + 1}>{new Date(Date.UTC(2024, i, 1)).toLocaleString('es-ES', { month: 'long', timeZone: 'UTC' }).toUpperCase()}</option>
                             ))}
                         </select>
                         <input type="number" value={year} onChange={e => setYear(Number(e.target.value))} className="border rounded p-2 w-20 bg-gray-50 font-medium" />
@@ -169,17 +200,16 @@ export default function RosterManager() {
                         document={<RosterPdfDocument month={month} year={year} shifts={shifts} />}
                         fileName={`Cuadrante_${month}_${year}.pdf`}
                     >
-                        {/* @ts-ignore */}
-                        {({ blob, url, loading, error }) => (
+                        {({ loading: pdfLoading }) => (
                             <button
-                                disabled={loading || shifts.length === 0}
-                                className={`flex items-center gap-2 px-4 py-2 rounded font-bold shadow transition ${loading || shifts.length === 0
+                                disabled={pdfLoading || shifts.length === 0}
+                                className={`flex items-center gap-2 px-4 py-2 rounded font-bold shadow transition ${pdfLoading || shifts.length === 0
                                     ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
                                     : 'bg-red-600 text-white hover:bg-red-700'
                                     }`}
                             >
                                 <FileText size={18} />
-                                {loading ? 'Generando PDF...' : 'Descargar PDF'}
+                                {pdfLoading ? 'Generando PDF...' : 'Descargar PDF'}
                             </button>
                         )}
                     </PDFDownloadLink>
@@ -220,9 +250,8 @@ export default function RosterManager() {
                 )}
 
                 {Object.keys(groupedShifts).map(dateKey => {
-                    const dateObj = new Date(dateKey);
-                    const dayName = dateObj.toLocaleDateString('es-ES', { weekday: 'long' });
-                    const formattedDate = dateObj.toLocaleDateString('es-ES', { day: 'numeric', month: 'long' });
+                    const dayName = formatDayName(dateKey);
+                    const formattedDate = formatLongDate(dateKey);
 
                     return (
                         <div key={dateKey}>
